@@ -1,0 +1,21 @@
+{
+    "name": "crosspad-grain",
+    "version": "0.2.0",
+    "license": "GPL-3.0-or-later",
+    "description": "CrossPad GRAIN: a granular synth and Repeater over one sample, with filter, crush, delay and reverb; the one app of the grain firmware kit",
+    "keywords": [
+        "crosspad",
+        "grain",
+        "granular",
+        "synth",
+        "repeater",
+        "lvgl"
+    ],
+    "dependencies": {
+        "crosspad-core": ">=2.46.0,<3.0.0",
+        "crosspad-gui": ">=2.13.0,<3.0.0"
+    },
+    "build": {
+        "appLibrary": true
+    }
+}

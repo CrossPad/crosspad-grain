@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The building blocks of GRAIN's effects. Plain C++, no platform: they run on
+// the board's render thread and in the host tests alike. Nothing here
+// allocates after init(), takes a lock or calls the OS. The filter, the noise
+// and the reverb are Drift's (crosspad-drift DriftDsp.hpp), which took them
+// from the FX Pad, where they were measured on the board.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <new>
+
+#if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
+#endif
+
+namespace grain {
+
+constexpr float kPi = 3.14159265358979f;
+
+inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/// A soft clip that never goes past +-1: unity slope at 0, flat at +-1.5.
+inline float softClip(float x)
+{
+    x = clampf(x, -1.5f, 1.5f);
+    return x - (4.0f / 27.0f) * x * x * x;
+}
+
+/// Floats in the fastest RAM there is: internal RAM on the board, the heap
+/// elsewhere. Null when there is none.
+inline float* allocFast(uint32_t n)
+{
+#if defined(ESP_PLATFORM)
+    if (void* p = heap_caps_malloc(n * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) return (float*)p;
+    return (float*)heap_caps_malloc(n * sizeof(float), MALLOC_CAP_8BIT);
+#else
+    return new (std::nothrow) float[n];
+#endif
+}
+inline void freeFast(float* p)
+{
+#if defined(ESP_PLATFORM)
+    heap_caps_free(p);
+#else
+    delete[] p;
+#endif
+}
+
+/// xorshift32: dice for the grains (the render's own, never shared).
+struct Rng {
+    uint32_t s = 0x9E3779B9u;
+    uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+    float unit() { return (float)(next() >> 8) * (1.0f / 16777216.0f); }        // 0..1
+    float bi() { return unit() * 2.0f - 1.0f; }                                  // -1..1
+};
+
+/// A one-pole low pass.
+struct OnePole {
+    float z = 0.0f;
+    float a = 1.0f;
+    void setHz(float hz, float rate) { a = 1.0f - std::exp(-2.0f * kPi * hz / rate); }
+    float lp(float x) { z += a * (x - z); return z; }
+    void reset() { z = 0.0f; }
+};
+
+/// Andrew Simper's trapezoidal state-variable filter: one tick gives the
+/// low, band and high outputs.
+struct Svf {
+    float ic1 = 0.0f, ic2 = 0.0f;
+    float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, k = 2.0f;
+    void set(float hz, float res, float rate)
+    {
+        const float g = std::tan(kPi * clampf(hz, 10.0f, rate * 0.45f) / rate);
+        k = 2.0f - 2.0f * clampf(res, 0.0f, 0.98f);
+        a1 = 1.0f / (1.0f + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+    }
+    /// 0 low, 1 band, 2 high.
+    float tick(float v0, int type)
+    {
+        const float v3 = v0 - ic2;
+        const float v1 = a1 * ic1 + a2 * v3;
+        const float v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2.0f * v1 - ic1;
+        ic2 = 2.0f * v2 - ic2;
+        return type == 0 ? v2 : type == 1 ? v1 : v0 - k * v1 - v2;
+    }
+    void reset() { ic1 = ic2 = 0.0f; }
+};
+
+/// A ring of floats exactly as long as it needs (allocFast()).
+struct Ring {
+    float* b = nullptr;
+    uint32_t len = 0, pos = 0;
+    Ring() = default;
+    Ring(const Ring&) = delete;
+    Ring& operator=(const Ring&) = delete;
+    ~Ring() { if (b) freeFast(b); }
+    bool init(uint32_t minLen)
+    {
+        len = minLen + 1;
+        b = allocFast(len);
+        if (!b) return false;
+        std::memset(b, 0, len * sizeof(float));
+        return true;
+    }
+    void clear() { if (b) std::memset(b, 0, len * sizeof(float)); }
+    float tap(uint32_t d) const
+    {
+        const uint32_t i = pos >= d ? pos - d : pos + len - d;
+        return b[i];
+    }
+    void write(float v)
+    {
+        b[pos] = v;
+        if (++pos == len) pos = 0;
+    }
+};
+
+/// Four allpasses diffusing the input, then a four-line Householder feedback
+/// network with damping in every line, run at half the sample rate.
+class Reverb {
+public:
+    bool init(float rate)
+    {
+        rate_ = rate * 0.5f;
+        const float s = rate_ / 22050.0f;
+        static const uint32_t kAp[4] = {142, 107, 379, 277};
+        static const uint32_t kLine[4] = {1427, 1601, 1867, 2053};
+        for (int i = 0; i < 4; ++i) {
+            apLen_[i] = (uint32_t)(kAp[i] * s);
+            len_[i] = (uint32_t)(kLine[i] * s);
+            if (!ap_[i].init(apLen_[i]) || !line_[i].init(len_[i])) return false;
+        }
+        return true;
+    }
+    void setDecay(float rt60)
+    {
+        for (int i = 0; i < 4; ++i) g_[i] = std::pow(10.0f, -3.0f * (float)len_[i] / (rt60 * rate_));
+    }
+    void setDamp(float hz) { for (auto& l : lp_) l.setHz(hz, rate_); }
+    void clear()
+    {
+        for (int i = 0; i < 4; ++i) {
+            ap_[i].clear();
+            line_[i].clear();
+            lp_[i].reset();
+        }
+        acc_ = pl_ = pr_ = cl_ = cr_ = 0.0f;
+    }
+    void tick(float in, float& l, float& r)
+    {
+        if (!odd_) {
+            odd_ = true;
+            acc_ = in;
+            l = 0.5f * (pl_ + cl_);
+            r = 0.5f * (pr_ + cr_);
+            return;
+        }
+        odd_ = false;
+        pl_ = cl_;
+        pr_ = cr_;
+        tank(0.5f * (acc_ + in), cl_, cr_);
+        l = pl_;
+        r = pr_;
+    }
+
+private:
+    void tank(float x, float& l, float& r)
+    {
+        for (int i = 0; i < 4; ++i) {
+            const float z = ap_[i].tap(apLen_[i]);
+            const float y = z - 0.65f * x;
+            ap_[i].write(x + 0.65f * y);
+            x = y;
+        }
+        float y[4];
+        for (int i = 0; i < 4; ++i) y[i] = lp_[i].lp(line_[i].tap(len_[i])) * g_[i];
+        const float h = 0.5f * (y[0] + y[1] + y[2] + y[3]);
+        for (int i = 0; i < 4; ++i) line_[i].write(y[i] - h + x + 1e-20f);
+        l = 0.7f * (y[0] - y[2]) + 0.3f * y[1];
+        r = 0.7f * (y[1] - y[3]) + 0.3f * y[2];
+    }
+
+    Ring ap_[4], line_[4];
+    OnePole lp_[4];
+    uint32_t apLen_[4] = {}, len_[4] = {};
+    float g_[4] = {};
+    float rate_ = 22050.0f;
+    bool odd_ = false;
+    float acc_ = 0.0f, pl_ = 0.0f, pr_ = 0.0f, cl_ = 0.0f, cr_ = 0.0f;
+};
+
+} // namespace grain

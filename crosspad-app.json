@@ -1,0 +1,25 @@
+{
+  "name": "Grain",
+  "id": "grain",
+  "version": "0.2.0",
+  "description": "CrossPad GRAIN: a granular synth and Repeater over one sample (the card, a take from the inputs or the demo), with filter, crush, delay and reverb; the one app of the grain firmware kit",
+  "category": "audio",
+  "icon": "grain.png",
+  "component_path": "components/crosspad-grain",
+  "kits": [
+    "grain"
+  ],
+  "platforms": [
+    "esp-idf",
+    "pc"
+  ],
+  "requires": {
+    "crosspad-core": ">=2.46.0,<3.0.0",
+    "crosspad-gui": ">=2.13.0,<3.0.0"
+  },
+  "changelog": [
+    "0.2.0: LATCH has three modes, cycled by its button and the encoder click: LATCH (pads toggle, held together), FOLLOW (one pad at a time, the next replaces it and the Repeater goes on in its rhythm, the same pad again lets go) and FREE (each hit cuts the one before with a 5 ms fade and starts its own sequence; the last one keeps sounding). STEP goes x1..x16, then BAR 2 / 3 / 4 / 8 (a key every that many bars at the BPM). The Repeater ends as soon as no key is held, so the next hit starts at step 1.",
+    "0.1.1: LOAD auditions while browsing: the highlighted (or tapped) WAV plays off the card through the sample tools' preview, and stops when the browser closes.",
+    "0.1.0: LVGL PROTO/lvgl_grain on the board: SAMPLE / GRAIN / REPEAT / FX. Up to 32 windowed grains (HANN, TRI, SOFT, PERC) read out of one sample held in PSRAM: position, size, density, spray, scan, pitch and fine, pitch random, reverse, stereo spread, attack and release per pad stream. The Repeater (rate 1/4..1/64, ramp, repeats to infinite, played/up/down/updown/random order, step, gate, probability, scan per repeat) with SIZE, PITCH, FX SEND and VOLUME curves (LIN / EXP / STEP, scale-quantised pitch) and eight presets. Filter (LP/BP/HP), bit crush, tempo-synced ping-pong delay and reverb; the FX curve drives what FX CURVE picks. Slices EQ16 / EQ8 / AUTO (onsets) between trim handles, KEYS plays the slice chromatically, LATCH and FREEZE. LOAD from the card's file explorer, REC IN through the sample tools, REC of the output to /sdcard/REC/GRAIN_nnn.wav. The patch and the sample's path on the card, autosaved 10 s after a change; a sung demo sample at first start; the power button goes back to the main firmware."
+  ]
+}
