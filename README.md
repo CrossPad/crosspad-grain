@@ -34,3 +34,9 @@ c++ -std=c++17 -O2 -I../src -I<crosspad-core>/include ../src/GrainModel.cpp \
     ../src/GrainSample.cpp ../src/GrainEngine.cpp <crosspad-core>/src/audio/WavLayout.cpp \
     test_engine.cpp -o test_engine && ./test_engine [out.wav]
 ```
+
+## Changelog
+
+- **0.2.0**: LATCH has three modes
+- **0.1.1**: LOAD auditions samples while browsing
+- **0.1.0**: first version: granular synth and Repeater
