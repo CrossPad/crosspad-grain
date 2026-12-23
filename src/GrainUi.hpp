@@ -14,6 +14,7 @@
 #pragma once
 #include "lvgl.h"
 #include "GrainModel.hpp"
+#include "GrainFeed.hpp"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -62,3 +63,15 @@ uint32_t cp_grain_pad_color(int idx);  /* 0xRRGGBB, ~30 fps */
 void cp_grain_encoder(int delta, bool held);
 void cp_grain_encoder_click(void);     /* LATCH: OFF -> LATCH -> FOLLOW -> FREE */
 void cp_grain_encoder_double(void);    /* FREEZE */
+
+/* For a computer that shows this CrossPad (GrainFeed.hpp): what the screen has, and the same taken over there.
+ * tick = when it was sent, in this side's lv_tick_get(). */
+void cp_grain_param_range(int k, int &mn, int &mx);
+void cp_grain_state(grain_feed::State &s);              /* all but the dialog and browser flags */
+void cp_grain_show_state(const grain_feed::State &s, uint32_t tick);
+const int8_t *cp_grain_wave(void);
+void cp_grain_show_wave(const int8_t *mm);
+/* The GRAIN view's fragment, when it has been drawn; null else. */
+const int8_t *cp_grain_frag(uint16_t &a, uint16_t &b);
+void cp_grain_show_frag(uint16_t a, uint16_t b, const int8_t *mm);
+void cp_grain_show_moving(const grain_feed::Moving &m, uint32_t tick);
