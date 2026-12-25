@@ -21,6 +21,7 @@
 #endif
 
 #include "GrainEngine.hpp"
+#include "GrainFeed.hpp"
 #include "GrainSample.hpp"
 #include "GrainUi.hpp"
 
@@ -39,12 +40,15 @@
 #include "crosspad-gui/components/ui_modal.h"
 #include "crosspad-gui/fw/IFwViewService.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
+#include "crosspad-gui/twin/app_feed.h"
+#include "crosspad-gui/twin/place.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "lvgl.h"
 
-#include <pthread.h>
-#include <unistd.h>
-
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -73,6 +77,19 @@ char s_savedPath[160] = "";
 grain::Sample* s_sample = nullptr;          // what the screen and the slicer read
 const grain::Sample* s_engineOld = nullptr; // swapped out, until the render lets go
 
+/// This screen shows another CrossPad: nothing is played, recorded or written.
+bool following() { return crosspad_gui::app_feed::following(); }
+void sayPopup(const char* label, const char* value);
+void askMain();
+
+/// The popups of what happened here by itself; a view gets the CrossPad's.
+void popup(const char* label, const char* value)
+{
+    if (following()) return;
+    cp_grain_popup(label, value);
+    sayPopup(label, value);
+}
+
 std::string path(const char* cardPath) { return crosspad_gui::getGuiPlatform().storagePath(cardPath); }
 
 /* ── The engine in the audio module ──────────────────────────────────── */
@@ -98,14 +115,29 @@ void useSample(grain::Sample* smp, const char* file)
     ev.sample = smp;
     if (!s_engine.post(ev)) {
         delete smp;
-        cp_grain_popup("NOT LOADED", "ENGINE BUSY");
+        popup("NOT LOADED", "ENGINE BUSY");
         return;
     }
     s_engineOld = s_sample;
     s_sample = smp;
     std::snprintf(s_samplePath, sizeof s_samplePath, "%s", file ? file : "");
     cp_grain_set_sample(smp->name, smp->durMs, smp->overview);
+    sayPopup("LOADED", smp->name);
 }
+
+/// A new sample starts untrimmed; the saved one, and the one the screen is built
+/// over again, keep the trim and the slices they had.
+void keepSlices(const grain_patch_t& from)
+{
+    if (!s_sample || from.trim_e <= from.trim_s || from.trim_e > s_sample->durMs) return;
+    s_patch.trim_s = from.trim_s;
+    s_patch.trim_e = from.trim_e;
+    std::memcpy(s_patch.bounds, from.bounds, sizeof s_patch.bounds);
+    s_engine.setPatch(s_patch);
+}
+
+grain_patch_t s_keep;               // the saved patch, until its sample is read
+char s_keepPath[160] = "";
 
 /* A WAV read off the card on a thread of its own; poll() takes the result. */
 enum class LoadState : uint8_t { Idle, Running, Done };
@@ -114,44 +146,43 @@ char s_loadPath[160];
 grain::Sample* s_loaded = nullptr;
 std::string s_loadErr;
 
-void* loadThread(void*)
+void loadTask(void*)
 {
     s_loaded = grain::sampleLoadWav(s_loadPath, s_loadErr);
     s_load.store(LoadState::Done, std::memory_order_release);
-    return nullptr;
+    vTaskDelete(nullptr);
 }
 
 bool loadBusy() { return s_load.load() != LoadState::Idle || s_engineOld != nullptr; }
 
+constexpr uint32_t kTaskStack = 6144;    // stdio + FATFS
+constexpr UBaseType_t kTaskPriority = 5;
+
 void startLoad(const char* file)
 {
+    if (following()) return;     // the CrossPad says what its sample looks like
     if (loadBusy()) {
-        cp_grain_popup("BUSY", "STILL LOADING");
+        popup("BUSY", "STILL LOADING");
         return;
     }
     std::snprintf(s_loadPath, sizeof s_loadPath, "%s", file);
     s_loaded = nullptr;
     s_loadErr.clear();
     s_load.store(LoadState::Running);
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 6144);   // stdio + FATFS
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    if (pthread_create(&t, &attr, loadThread, nullptr) != 0) {
+    if (xTaskCreate(loadTask, "grain_load", kTaskStack, nullptr, kTaskPriority, nullptr) != pdPASS) {
         s_load.store(LoadState::Idle);
-        cp_grain_popup("NOT LOADED", "NO MEMORY");
+        popup("NOT LOADED", "NO MEMORY");
     } else {
         const char* b = std::strrchr(file, '/');
-        cp_grain_popup("LOADING", b ? b + 1 : file);
+        popup("LOADING", b ? b + 1 : file);
     }
-    pthread_attr_destroy(&attr);
 }
 
 /* ── LOAD: the file explorer over the screen ──────────────────────────── */
 
 lv_obj_t* s_root = nullptr;
 lv_group_t* s_group = nullptr;
+lv_obj_t* s_confirm = nullptr;          // the way back to the main firmware, asked
 
 lv_indev_t* navEncoder() { return crosspad_gui::getGuiPlatform().getNavigationEncoder(); }
 crosspad::ISampleTools* tools() { return crosspad::getPlatformServices().sampleTools; }
@@ -164,7 +195,7 @@ crosspad::ISampleTools* tools() { return crosspad::getPlatformServices().sampleT
 void explorerPreview(const char* file)
 {
     crosspad::ISampleTools* t = tools();
-    if (!t) return;
+    if (!t || following()) return;
     if (!file) {
         t->stopPreview();
         return;
@@ -181,16 +212,44 @@ void explorerDone(lv_event_t* e)
     startLoad(path(f.path.c_str()).c_str());
 }
 
+/* A computer that comes while the explorer is up gets to the same folder by
+ * the app's place (twin/place.h); everything else it is told. */
+lv_obj_t* s_browser = nullptr;
+void openBrowser();
+
+void browserPlace(crosspad_gui::Place& p)
+{
+    const crosspad_gui::FileExplorerPlace files(p);
+    if (p.arrived()) files.show(p, openBrowser);
+}
+
+void browserGone(lv_event_t*)
+{
+    s_browser = nullptr;
+    crosspad_gui::Place::clear(browserPlace);
+}
+
+void openBrowser()
+{
+    if (!s_root || s_browser) return;
+    file_explorer_set_preview_callback(explorerPreview);
+    s_browser = lv_CreateFileExplorer(s_root, FILTER_AUDIO, "/", explorerDone, nullptr);
+    if (!s_browser) {
+        popup("LOAD", "BROWSER ALREADY OPEN");
+        return;
+    }
+    lv_obj_add_event_cb(s_browser, browserGone, LV_EVENT_DELETE, nullptr);
+    crosspad_gui::Place::set(browserPlace);
+}
+
 void enLoad(void*)
 {
     if (!s_root) return;
     if (loadBusy()) {
-        cp_grain_popup("BUSY", "STILL LOADING");
+        popup("BUSY", "STILL LOADING");
         return;
     }
-    file_explorer_set_preview_callback(explorerPreview);
-    if (!lv_CreateFileExplorer(s_root, FILTER_AUDIO, "/", explorerDone, nullptr))
-        cp_grain_popup("LOAD", "BROWSER ALREADY OPEN");
+    openBrowser();
 }
 
 /* ── REC IN: a take through the sample tools, then loaded ─────────────── */
@@ -202,11 +261,12 @@ uint32_t s_recInAt = 0, s_recInMs = 0;
 void enRecIn(uint32_t ms, void*)
 {
     crosspad::ISampleTools* t = tools();
-    if (!t) { cp_grain_popup("REC IN", "NO INPUT ON THIS BOARD"); return; }
-    if (s_recIn != RecInState::Idle || loadBusy()) { cp_grain_popup("REC IN", "BUSY"); return; }
+    if (following()) return;
+    if (!t) { popup("REC IN", "NO INPUT ON THIS BOARD"); return; }
+    if (s_recIn != RecInState::Idle || loadBusy()) { popup("REC IN", "BUSY"); return; }
     if (!t->selectInput(t->input()) || !t->startRecording()) {
         t->releaseInput();
-        cp_grain_popup("REC IN", "IS THE CARD IN?");
+        popup("REC IN", "IS THE CARD IN?");
         return;
     }
     s_recIn = RecInState::Recording;
@@ -230,7 +290,7 @@ void pollRecIn()
     s_recIn = RecInState::Idle;
     t->releaseInput();
     if (st.recording || !st.error.empty() || st.file.empty()) {
-        cp_grain_popup("REC IN FAILED", st.error.empty() ? "THE TAKE DID NOT END" : st.error.c_str());
+        popup("REC IN FAILED", st.error.empty() ? "THE TAKE DID NOT END" : st.error.c_str());
         return;
     }
     startLoad(st.file.c_str());
@@ -244,7 +304,7 @@ std::atomic<bool> s_recSaved{false};
 char s_recName[48] = "";
 uint32_t s_recRate = 44100;
 
-void* recThread(void*)
+void record()
 {
     crosspad::IFileSystem* fs = crosspad::getPlatformServices().fileSystem;
     const std::string dir = path(kRecDir);
@@ -263,7 +323,7 @@ void* recThread(void*)
     if (!buf || !wav.open(file, s_recRate, 2)) {
         s_engine.setRecording(false);
         s_rec.store(RecState::Failed);
-        return nullptr;
+        return;
     }
     bool ok = true;
     for (;;) {
@@ -273,43 +333,43 @@ void* recThread(void*)
             continue;
         }
         if (s_rec.load() == RecState::Stopping) break;
-        usleep(20000);
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
     s_engine.setRecording(false);
     wav.close();
     s_recSaved.store(ok);
     s_rec.store(ok ? RecState::Idle : RecState::Failed);
-    return nullptr;
+}
+
+void recTask(void*)
+{
+    record();
+    vTaskDelete(nullptr);
 }
 
 void enRec(bool on, void*)
 {
+    if (following()) return;
     if (!on) {
         RecState r = RecState::Running;
-        if (s_rec.compare_exchange_strong(r, RecState::Stopping)) cp_grain_popup("SAVING", "REC");
+        if (s_rec.compare_exchange_strong(r, RecState::Stopping)) popup("SAVING", "REC");
         return;
     }
     if (s_rec.load() != RecState::Idle) {
         cp_grain_set_rec(false);
-        cp_grain_popup("REC", "STILL SAVING THE LAST ONE");
+        popup("REC", "STILL SAVING THE LAST ONE");
         return;
     }
     s_recRate = s_engine.sampleRate() ? s_engine.sampleRate() : 44100;
     s_recSaved.store(false);
     s_rec.store(RecState::Running);
     s_engine.setRecording(true);
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 6144);   // stdio + FATFS
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    if (pthread_create(&t, &attr, recThread, nullptr) != 0) {
+    if (xTaskCreate(recTask, "grain_rec", kTaskStack, nullptr, kTaskPriority, nullptr) != pdPASS) {
         s_engine.setRecording(false);
         s_rec.store(RecState::Idle);
         cp_grain_set_rec(false);
-        cp_grain_popup("NOT RECORDING", "NO MEMORY");
+        popup("NOT RECORDING", "NO MEMORY");
     }
-    pthread_attr_destroy(&attr);
 }
 
 /* ── The patch and the sample's path on the card ──────────────────────── */
@@ -323,6 +383,7 @@ struct SavedState {
 
 void saveState()
 {
+    if (following()) return;
     crosspad::IFileSystem* fs = crosspad::getPlatformServices().fileSystem;
     if (fs) fs->makeDir(path(kStateDir).c_str());
     SavedState st{};
@@ -360,6 +421,7 @@ bool loadState(SavedState& st)
 
 void enNoteOn(int key, int slice, int semis, float vel, void*)
 {
+    if (following()) return;
     grain::Event ev{grain::Cmd::NoteOn};
     ev.key = (int8_t)key;
     ev.slice = (int8_t)slice;
@@ -369,12 +431,14 @@ void enNoteOn(int key, int slice, int semis, float vel, void*)
 }
 void enNoteOff(int key, void*)
 {
+    if (following()) return;
     grain::Event ev{grain::Cmd::NoteOff};
     ev.key = (int8_t)key;
     s_engine.post(ev);
 }
 void enNoteCut(int key, int slice, int semis, float vel, void*)
 {
+    if (following()) return;
     grain::Event ev{grain::Cmd::NoteOn};
     ev.key = (int8_t)key;
     ev.slice = (int8_t)slice;
@@ -396,11 +460,144 @@ void enPeaks(uint16_t a, uint16_t b, int cols, int8_t* mm, void*)
 }
 void enFreeze(bool on, void*)
 {
+    if (following()) return;
     grain::Event ev{grain::Cmd::Freeze};
     ev.semis = on ? 1 : 0;
     s_engine.post(ev);
 }
 void enKill(void*) { s_engine.post(grain::Event{grain::Cmd::KillTails}); }
+
+/* ── A computer that shows this CrossPad (GrainFeed.hpp) ─────────────── */
+
+constexpr const char* kFeedApp = "Grain";
+constexpr uint32_t kStateMs = 100;      // at most 10 states a second
+constexpr uint32_t kMovingMs = 33;      // ... and 30 of what moves
+constexpr uint32_t kAgainMs = 2000;     // said again: whatever set the two apart is over then
+
+
+struct Sender {
+    uint32_t session = 0, stateAt = 0, movingAt = 0, againAt = 0;
+    uint8_t state[grain_feed::kMaxState] = {};
+    size_t stateLen = 0;
+    int8_t wave[grain::kOverviewCols * 2] = {};
+    uint16_t fragA = 0, fragB = 0;
+    bool waveOwed = true, stateOwed = true, fragOwed = true;
+    uint8_t count = 0;
+    grain_feed::Moving moving;
+    uint32_t gAt[grain_feed::kMostGrains] = {}, rAt[grain_feed::kMostRepeats] = {};
+    uint8_t msg[grain_feed::kWaveBytes + 8];
+};
+std::unique_ptr<Sender> s_send;         // only while a computer follows
+
+void sayPopup(const char* label, const char* value)
+{
+    if (!crosspad_gui::app_feed::wanted()) return;
+    uint8_t m[grain_feed::kMaxPopup];
+    crosspad_gui::app_feed::send(kFeedApp, m, grain_feed::encodePopup(label, value, m));
+}
+
+/// The newest of a message's grains and steps are kept.
+template <class T, int N>
+void push(T (&list)[N], uint32_t (&at)[N], uint8_t& n, const T& v)
+{
+    if (n == N) {
+        std::memmove(list, list + 1, sizeof(T) * (N - 1));
+        std::memmove(at, at + 1, sizeof(uint32_t) * (N - 1));
+        --n;
+    }
+    list[n] = v;
+    at[n++] = lv_tick_get();
+}
+
+void feedOut()
+{
+    namespace app_feed = crosspad_gui::app_feed;
+    if (!app_feed::wanted()) { s_send.reset(); return; }
+    if (!s_send) s_send.reset(new (std::nothrow) Sender);
+    if (!s_send) return;
+    Sender& s = *s_send;
+    const uint32_t now = lv_tick_get();
+    const bool newcomer = s.session != app_feed::session();
+    if (newcomer || now - s.againAt >= kAgainMs) {
+        s.againAt = now;
+        s.waveOwed = s.stateOwed = s.fragOwed = true;
+        s.session = app_feed::session();
+    }
+
+    grain_feed::State st;
+    cp_grain_state(st);
+    if (s_confirm) st.flags |= grain_feed::kConfirm;
+    if (s_browser) st.flags |= grain_feed::kBrowser;
+    uint8_t bytes[grain_feed::kMaxState];
+    const size_t n = grain_feed::encodeState(st, cp_grain_param_range, bytes);
+    if (n != s.stateLen || std::memcmp(bytes, s.state, n) != 0) s.stateOwed = true;
+    if (s.stateOwed && (newcomer || now - s.stateAt >= kStateMs) && app_feed::send(kFeedApp, bytes, n)) {
+        std::memcpy(s.state, bytes, n);
+        s.stateLen = n;
+        s.stateAt = now;
+        s.stateOwed = false;
+    }
+
+    const int8_t* wave = cp_grain_wave();
+    if (std::memcmp(wave, s.wave, sizeof s.wave) != 0) s.waveOwed = true;
+    if (s.waveOwed && app_feed::send(kFeedApp, s.msg, grain_feed::encodeWave(wave, s.msg))) {
+        std::memcpy(s.wave, wave, sizeof s.wave);
+        s.waveOwed = false;
+    }
+
+    uint16_t a = 0, b = 0;
+    if (const int8_t* frag = cp_grain_frag(a, b)) {
+        if (a != s.fragA || b != s.fragB) s.fragOwed = true;
+        if (s.fragOwed && app_feed::send(kFeedApp, s.msg, grain_feed::encodeFrag(a, b, frag, s.msg))) {
+            s.fragA = a;
+            s.fragB = b;
+            s.fragOwed = false;
+        }
+    }
+
+    const uint8_t count = (uint8_t)std::min(s_engine.activeGrains(), 32);
+    if ((s.moving.ng || s.moving.nr || count != s.count) && now - s.movingAt >= kMovingMs) {
+        s.moving.count = count;
+        for (int i = 0; i < s.moving.ng; ++i) s.moving.grains[i].age = (uint8_t)std::min<uint32_t>(now - s.gAt[i], 255);
+        for (int i = 0; i < s.moving.nr; ++i) s.moving.repeats[i].age = (uint8_t)std::min<uint32_t>(now - s.rAt[i], 255);
+        uint8_t m[grain_feed::kMaxMoving];
+        if (app_feed::send(kFeedApp, m, grain_feed::encodeMoving(s.moving, m))) s.count = count;
+        s.moving.ng = s.moving.nr = 0;      // a queue that is full loses them: they are gone in a moment
+        s.movingAt = now;
+    }
+}
+
+#ifndef ESP_PLATFORM
+/// app_feed::Receiver, on the computer.
+void feedIn(const uint8_t* d, size_t n, uint32_t tick)
+{
+    if (n < 2 || !s_root) return;
+    if (d[0] == grain_feed::kState) {
+        grain_feed::State st;
+        if (!grain_feed::decodeState(d, n, cp_grain_param_range, st)) return;
+        cp_grain_show_state(st, tick);
+        const bool confirm = st.flags & grain_feed::kConfirm;
+        if (confirm && !s_confirm) askMain();
+        else if (!confirm && s_confirm) ui_modal_confirm_dismiss(s_confirm, false);
+        // Before this returns: a place there is keeps the replay following it.
+        if ((st.flags & grain_feed::kBrowser) && !s_browser) crosspad_gui::Place::set(browserPlace);
+        else if (!(st.flags & grain_feed::kBrowser) && !s_browser) crosspad_gui::Place::clear(browserPlace);
+    } else if (d[0] == grain_feed::kWave) {
+        int8_t wave[grain::kOverviewCols * 2];
+        if (grain_feed::decodeWave(d, n, wave)) cp_grain_show_wave(wave);
+    } else if (d[0] == grain_feed::kFrag) {
+        uint16_t a, b;
+        int8_t mm[grain::kOverviewCols * 2];
+        if (grain_feed::decodeFrag(d, n, a, b, mm)) cp_grain_show_frag(a, b, mm);
+    } else if (d[0] == grain_feed::kMoving) {
+        grain_feed::Moving m;
+        if (grain_feed::decodeMoving(d, n, m)) cp_grain_show_moving(m, tick);
+    } else if (d[0] == grain_feed::kPopup) {
+        char label[grain_feed::kPopLabel + 1], value[grain_feed::kPopValue + 1];
+        if (grain_feed::decodePopup(d, n, label, value)) cp_grain_popup(label, value);
+    }
+}
+#endif
 
 /* ── Pads (their own task: posted to the LVGL thread) ─────────────────── */
 
@@ -449,11 +646,22 @@ uint32_t s_clickAt = 0;
 /// REC and the autosave.
 void poll(lv_timer_t*)
 {
+    const bool view = following();       // what moves there comes from the CrossPad
     grain::GrainVis g;
-    while (s_engine.popGrain(g)) cp_grain_on_grain(g.xMs, g.wMs, g.durMs, g.pitch, g.pad);
+    while (s_engine.popGrain(g)) {
+        if (view) continue;
+        cp_grain_on_grain(g.xMs, g.wMs, g.durMs, g.pitch, g.pad);
+        if (s_send) push(s_send->moving.grains, s_send->gAt, s_send->moving.ng,
+                         grain_feed::Grain{g.xMs, g.wMs, std::max<uint16_t>(g.durMs, 1), g.pitch, g.pad, 0});
+    }
     grain::RepeatVis r;
-    while (s_engine.popRepeat(r)) cp_grain_on_repeat(r.n, r.key, r.durMs, r.skipped);
-    cp_grain_set_count(s_engine.activeGrains());
+    while (s_engine.popRepeat(r)) {
+        if (view) continue;
+        cp_grain_on_repeat(r.n, r.key, r.durMs, r.skipped);
+        if (s_send) push(s_send->moving.repeats, s_send->rAt, s_send->moving.nr,
+                         grain_feed::Repeat{r.n, r.key, std::max<uint16_t>(r.durMs, 1), (uint8_t)r.skipped, 0});
+    }
+    if (!view) cp_grain_set_count(s_engine.activeGrains());
 
     if (const grain::Sample* old = s_engine.retired()) {
         if (old == s_engineOld) s_engineOld = nullptr;
@@ -461,8 +669,11 @@ void poll(lv_timer_t*)
     }
     if (s_load.load(std::memory_order_acquire) == LoadState::Done && !s_engineOld) {
         s_load.store(LoadState::Idle);
-        if (s_loaded) useSample(s_loaded, s_loadPath);
-        else cp_grain_popup("NOT LOADED", s_loadErr.c_str());
+        if (s_loaded) {
+            useSample(s_loaded, s_loadPath);
+            if (s_keepPath[0] && !std::strcmp(s_keepPath, s_loadPath)) keepSlices(s_keep);
+        } else popup("NOT LOADED", s_loadErr.c_str());
+        s_keepPath[0] = '\0';
         s_loaded = nullptr;
     }
     pollRecIn();
@@ -470,16 +681,18 @@ void poll(lv_timer_t*)
     const RecState rs = s_rec.load();
     if (rs == RecState::Failed) {
         cp_grain_set_rec(false);
-        cp_grain_popup("NOT SAVED", "IS THE CARD IN?");
+        popup("NOT SAVED", "IS THE CARD IN?");
         s_rec.store(RecState::Idle);
     } else if (rs == RecState::Idle && s_recSaved.exchange(false)) {
-        cp_grain_popup("SAVED", s_recName);
+        popup("SAVED", s_recName);
     }
 
     if (s_clickPending && lv_tick_elaps(s_clickAt) >= kDoubleClickMs) {
         s_clickPending = false;
         cp_grain_encoder_click();
     }
+    feedOut();
+    if (view) return;           // a view writes nothing
 
     /* Autosave: 10 s after the patch or the sample last changed. */
     const uint32_t now = lv_tick_get();
@@ -539,22 +752,33 @@ void onEncoder(lv_event_t* e)
     cp_grain_encoder(k == LV_KEY_RIGHT ? 1 : -1, s_encDown);
 }
 
+void confirmGone(lv_event_t* e)
+{
+    if (lv_event_get_target(e) == s_confirm) s_confirm = nullptr;
+}
+
 void leaveToMain(bool yes, void*)
 {
-    if (!yes) return;
+    if (!yes || following()) return;
     enRec(false, nullptr);
     if (stateChanged()) saveState();
     s_engine.post(grain::Event{grain::Cmd::AllOff});
     if (!crosspad_gui::fwViewService().flowSwitchAndRestart(true))
-        cp_grain_popup("NO MAIN FIRMWARE", "IN THE OTHER SLOT");
+        popup("NO MAIN FIRMWARE", "IN THE OTHER SLOT");
+}
+
+void askMain()
+{
+    s_confirm = ui_modal_confirm("Main firmware", "Leave GRAIN and restart into the main firmware?", "Restart", "Cancel",
+                                 leaveToMain, nullptr, nullptr);
+    if (s_confirm) lv_obj_add_event_cb(s_confirm, confirmGone, LV_EVENT_DELETE, nullptr);
 }
 
 /// The power button's back: GRAIN has no levels of its own, so it offers the
 /// way back to the main firmware.
 bool onPowerBack(void*)
 {
-    ui_modal_confirm("Main firmware", "Leave GRAIN and restart into the main firmware?", "Restart", "Cancel",
-                     leaveToMain, nullptr, nullptr);
+    askMain();
     return true;
 }
 
@@ -567,7 +791,7 @@ lv_obj_t* lv_CreateGrain(lv_obj_t* parent, App* app)
     if (!started) {
         s_engineOk = s_engine.init(kMaxRate);
         grain_patch_default(&s_patch);
-        restore = loadState(saved);
+        restore = !following() && loadState(saved);
         if (restore) {
             s_patch = saved.patch;
             s_savedPatch = s_patch;
@@ -594,10 +818,20 @@ lv_obj_t* lv_CreateGrain(lv_obj_t* parent, App* app)
          * there is one, replaces it as soon as the card has given it up. */
         const uint32_t rate = crosspad::getAudioModule().getConfig().sampleRate;
         if (grain::Sample* demo = grain::sampleDemo(rate ? rate : 44100)) useSample(demo, nullptr);
-        if (restore && saved.sample[0]) startLoad(saved.sample);
-        if (!s_engineOk) cp_grain_popup("LOW MEMORY", "NO DELAY / REC");
+        if (restore) {
+            if (saved.sample[0]) {
+                s_keep = saved.patch;
+                std::memcpy(s_keepPath, saved.sample, sizeof s_keepPath);
+                startLoad(saved.sample);
+            } else {
+                keepSlices(saved.patch);
+            }
+        }
+        if (!s_engineOk) popup("LOW MEMORY", "NO DELAY / REC");
     } else if (s_sample) {
+        const grain_patch_t before = s_patch;
         cp_grain_set_sample(s_sample->name, s_sample->durMs, s_sample->overview);
+        keepSlices(before);
     }
 
     s_input = lv_obj_create(root);
@@ -622,6 +856,9 @@ lv_obj_t* lv_CreateGrain(lv_obj_t* parent, App* app)
         crosspad::getPadManager().registerPadLogic(kPadLogicName, s_padLogic);
     }
     for (auto& c : s_padColor) c = 0xFFFFFFFFu;
+#ifndef ESP_PLATFORM
+    if (following()) crosspad_gui::app_feed::setReceiver(feedIn);
+#endif
     s_poll = lv_timer_create(poll, kPollMs, nullptr);
     s_leds = lv_timer_create(paintLeds, kLedMs, nullptr);
     return root;
@@ -644,6 +881,11 @@ void lv_DestroyGrain(lv_obj_t* root)
     }
     s_input = nullptr;
     s_root = nullptr;
+    s_send.reset();
+    crosspad_gui::Place::clear(browserPlace);
+#ifndef ESP_PLATFORM
+    crosspad_gui::app_feed::setReceiver(nullptr);
+#endif
     s_clickPending = false;
     cp_grain_forget();
     if (root) lv_obj_delete_async(root);

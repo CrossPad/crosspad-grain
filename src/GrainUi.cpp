@@ -7,6 +7,7 @@
  * views are redrawn while a grain or a step is on screen, not every frame;
  * the sample arrives on the LVGL thread already, so it is applied at once. */
 #include "GrainUi.hpp"
+#include "crosspad-gui/twin/app_feed.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -97,6 +98,7 @@ static int nslices(void) { return S.p->mode == GS_EQ8 ? 8 : 16; }
 static int region_of(int pad) { return S.p->mode == GS_EQ8 ? pad / 2 : pad; }
 static void region(int pad, uint16_t *a, uint16_t *b) { int i = region_of(pad); *a = S.p->bounds[i]; *b = S.p->bounds[i + 1]; }
 static void refresh(void);
+static bool following(void) { return crosspad_gui::app_feed::following(); }
 static void send(void) { if (S.has_e && S.e.params) S.e.params(S.p, S.e.user); }
 
 static void fmt(int k, char *o, size_t n) {
@@ -196,7 +198,7 @@ static void frag_draw(lv_event_t *e) {
     lv_layer_t *L = lv_event_get_layer(e); lv_area_t a; lv_obj_get_coords((lv_obj_t *)lv_event_get_target(e), &a); int H = 42, X = a.x1, Y = a.y1;
     d_rect(L, X, Y, X + WW - 1, Y + H - 1, 6, WELL, LV_OPA_COVER); if (!S.dur) return;
     uint16_t ra, rb; region(S.sel, &ra, &rb);
-    if (ra != S.fr_a || rb != S.fr_b) { S.fr_a = ra; S.fr_b = rb; if (S.has_e && S.e.peaks) S.e.peaks(ra, rb, WW, S.fr, S.e.user); else memset(S.fr, 0, sizeof S.fr); }
+    if (!following() && (ra != S.fr_a || rb != S.fr_b)) { S.fr_a = ra; S.fr_b = rb; if (S.has_e && S.e.peaks) S.e.peaks(ra, rb, WW, S.fr, S.e.user); else memset(S.fr, 0, sizeof S.fr); }
     uint32_t col = scol(S.sel);
     for (int x = 0; x < WW; x++) { int y1 = Y + H / 2 - S.fr[x * 2 + 1] * (H / 2 - 4) / 127, y2 = Y + H / 2 - S.fr[x * 2] * (H / 2 - 4) / 127; d_rect(L, X + x, y1, X + x, y2 > y1 ? y2 : y1, 0, col, 140); }
     int px = X + V(GP_POS) * WW / 100, sp = V(GP_SPRAY) * WW / 200;
@@ -471,17 +473,71 @@ void cp_grain_set_rec(bool on) { if (S.rec == on) return; S.rec = on; if (on) S.
 void cp_grain_set_sample(const char *name, uint16_t dur, const int8_t *mm) {
     snprintf(S.name, sizeof S.name, "%s", name ? name : ""); S.dur = dur;
     if (mm) memcpy(S.ov, mm, sizeof S.ov); else memset(S.ov, 0, sizeof S.ov);
-    S.p->trim_s = 0; S.p->trim_e = S.dur; reslice(); if (U.root) { pop("LOADED", S.name, 100); refresh(); }
+    S.p->trim_s = 0; S.p->trim_e = S.dur; reslice(); if (U.root) { if (!following()) pop("LOADED", S.name, 100); refresh(); }
 }
-void cp_grain_on_grain(uint16_t x, uint16_t w, uint16_t dur, int8_t pitch, uint8_t slice) {
-    uint32_t now = lv_tick_get(), i = S.gh % NGR; S.gv[i] = gvis_t{now, x, w, (uint16_t)(dur ? dur : 1), pitch, slice}; S.gh++;
+static void add_grain(uint32_t now, uint16_t x, uint16_t w, uint16_t dur, int8_t pitch, uint8_t slice) {
+    uint32_t i = S.gh % NGR; S.gv[i] = gvis_t{now, x, w, (uint16_t)(dur ? dur : 1), pitch, slice}; S.gh++;
     if ((int32_t)(now + dur - S.vis_until) > 0) S.vis_until = now + dur;
 }
-void cp_grain_on_repeat(uint8_t n, uint8_t key, uint16_t dur, bool skip) {
-    uint32_t now = lv_tick_get(), i = S.rh % NREP; S.rv[i] = rvis_t{now, (uint16_t)(dur ? dur : 1), n, key, (uint8_t)skip}; S.rh++;
+void cp_grain_on_grain(uint16_t x, uint16_t w, uint16_t dur, int8_t pitch, uint8_t slice) { add_grain(lv_tick_get(), x, w, dur, pitch, slice); }
+static void add_repeat(uint32_t now, uint8_t n, uint8_t key, uint16_t dur, bool skip) {
+    uint32_t i = S.rh % NREP; S.rv[i] = rvis_t{now, (uint16_t)(dur ? dur : 1), n, key, (uint8_t)skip}; S.rh++;
     if ((int32_t)(now + dur - S.vis_until) > 0) S.vis_until = now + dur;
 }
+void cp_grain_on_repeat(uint8_t n, uint8_t key, uint16_t dur, bool skip) { add_repeat(lv_tick_get(), n, key, dur, skip); }
 void cp_grain_set_count(int n) { S.count = clampi(n, 0, 32); }
+
+/* ---------- a computer that shows this CrossPad */
+void cp_grain_param_range(int k, int &mn, int &mx) { mn = PD[k].mn; mx = PD[k].mx; }
+void cp_grain_state(grain_feed::State &s) {
+    s = grain_feed::State{};
+    s.patch = *S.p; s.tab = (uint8_t)S.tab; s.sel = (uint8_t)S.sel; s.preset = (int8_t)S.preset; s.fxsel = (uint8_t)S.fxsel; s.lmode = (uint8_t)S.lmode;
+    s.flags = (uint8_t)((S.freeze ? grain_feed::kFreeze : 0) | (S.keys ? grain_feed::kKeysOn : 0) | (S.rec ? grain_feed::kRec : 0) |
+                        (S.gpage ? grain_feed::kGrainPage : 0) | (S.curves ? grain_feed::kCurves : 0));
+    for (int i = 0; i < 4; i++) s.selk[i] = (int8_t)S.selk[i];
+    s.phys = S.phys; s.recSec = S.rec ? (uint16_t)(lv_tick_elaps(S.rec_t0) / 1000) : 0; s.dur = S.dur;
+    memcpy(s.name, S.name, sizeof s.name);
+    s.nheld = (uint8_t)clampi(S.nheld, 0, 16);
+    for (int i = 0; i < s.nheld; i++) s.held[i] = {(uint8_t)S.held[i].key, (uint8_t)S.held[i].slice, (uint8_t)S.held[i].semis};
+}
+void cp_grain_show_state(const grain_feed::State &s, uint32_t tick) {
+    if (!S.p) return;
+    const bool rec = s.flags & grain_feed::kRec;
+    if (rec) S.rec_t0 = tick - (uint32_t)s.recSec * 1000u;
+    grain_feed::State mine; cp_grain_state(mine);
+    uint8_t a[grain_feed::kMaxState], b[grain_feed::kMaxState];
+    grain_feed::State there = s; there.flags &= (uint8_t)~(grain_feed::kConfirm | grain_feed::kBrowser);
+    mine.recSec = there.recSec;
+    const size_t na = grain_feed::encodeState(mine, cp_grain_param_range, a), nb = grain_feed::encodeState(there, cp_grain_param_range, b);
+    if (na == nb && !memcmp(a, b, na)) return;          /* nothing to build again */
+    *S.p = s.patch; S.tab = (grain_tab_t)s.tab; S.sel = s.sel; S.preset = s.preset; S.fxsel = s.fxsel; S.lmode = s.lmode; S.latch = s.lmode != LM_OFF;
+    S.freeze = s.flags & grain_feed::kFreeze; S.keys = s.flags & grain_feed::kKeysOn; S.rec = rec;
+    S.gpage = s.flags & grain_feed::kGrainPage; S.curves = s.flags & grain_feed::kCurves;
+    for (int i = 0; i < 4; i++) S.selk[i] = s.selk[i];
+    S.phys = s.phys; S.dur = s.dur; memcpy(S.name, s.name, sizeof S.name);
+    S.nheld = s.nheld; for (int i = 0; i < s.nheld; i++) S.held[i] = {s.held[i].key, s.held[i].slice, s.held[i].semis};
+    if (!U.root) return;
+    if (S.dirty) { if (U.cv) lv_obj_invalidate(U.cv); }  /* a finger on a view: built again on release */
+    else refresh();
+}
+const int8_t *cp_grain_wave(void) { return S.ov; }
+void cp_grain_show_wave(const int8_t *mm) {
+    if (!memcmp(S.ov, mm, sizeof S.ov)) return;
+    memcpy(S.ov, mm, sizeof S.ov); if (U.cv) lv_obj_invalidate(U.cv);
+}
+const int8_t *cp_grain_frag(uint16_t &a, uint16_t &b) {
+    if (S.tab != GT_GRAIN || S.fr_b <= S.fr_a) return nullptr;
+    a = S.fr_a; b = S.fr_b; return S.fr;
+}
+void cp_grain_show_frag(uint16_t a, uint16_t b, const int8_t *mm) {
+    if (a == S.fr_a && b == S.fr_b && !memcmp(S.fr, mm, sizeof S.fr)) return;
+    S.fr_a = a; S.fr_b = b; memcpy(S.fr, mm, sizeof S.fr); if (U.cv) lv_obj_invalidate(U.cv);
+}
+void cp_grain_show_moving(const grain_feed::Moving &m, uint32_t tick) {
+    for (int i = 0; i < m.ng; i++) { const grain_feed::Grain &g = m.grains[i]; add_grain(tick - g.age, g.x, g.w, g.dur, g.pitch, g.pad); }
+    for (int i = 0; i < m.nr; i++) { const grain_feed::Repeat &r = m.repeats[i]; add_repeat(tick - r.age, r.n, r.key, r.dur, r.skip != 0); }
+    cp_grain_set_count(m.count);
+}
 
 /* LATCH: OFF -> LATCH (pads toggle, held together) -> FOLLOW (one pad at a time: the next replaces it and the
  * Repeater goes on in its rhythm, the same pad again lets go) -> FREE (one pad at a time: each hit cuts the one
@@ -514,10 +570,11 @@ void cp_grain_pad(int k, bool down, float vel) {
             held_t h = {k, region_of(S.keys ? S.sel : k), S.keys ? k : 0};
             E(note_on, h.key, h.slice, h.semis, vel);
             while (S.nheld) drop_held(0);
-            S.held[S.nheld++] = h; refresh(); return;
+            grain_feed::append(S.held, S.nheld, h); refresh(); return;
         }
         if (S.keys && S.nheld >= 4) { E(note_off, S.held[0].key); memmove(&S.held[0], &S.held[1], (S.nheld - 1) * sizeof(held_t)); S.nheld--; }
-        held_t h = {k, region_of(S.keys ? S.sel : k), S.keys ? k : 0}; S.held[S.nheld++] = h;
+        held_t h = {k, region_of(S.keys ? S.sel : k), S.keys ? k : 0};
+        if (!grain_feed::append(S.held, S.nheld, h)) return;
         E(note_on, h.key, h.slice, h.semis, vel);
     } else {
         S.phys &= ~(1u << k); if (S.latch || at < 0) return;
